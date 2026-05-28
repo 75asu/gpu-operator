@@ -1770,6 +1770,7 @@ func (v *VGPUManager) runValidation(silent bool) (hostDriver bool, err error) {
 func waitForVFs(ctx context.Context, timeout time.Duration) error {
 	pollInterval := time.Duration(sleepIntervalSecondsFlag) * time.Second
 	nvpciLib := nvpci.New()
+	nvmdevLib := nvmdev.New()
 
 	return wait.PollUntilContextTimeout(ctx, pollInterval, timeout, true, func(ctx context.Context) (bool, error) {
 		gpus, err := nvpciLib.GetGPUs()
@@ -1778,11 +1779,28 @@ func waitForVFs(ctx context.Context, timeout time.Duration) error {
 			return false, nil
 		}
 
+		// Skip GPUs in mdev mode (e.g. T4): PCIe advertises SR-IOV but the
+		// driver uses mdev. Missing /sys/class/mdev_bus = no mdev support.
+		mdevAddrs := map[string]bool{}
+		if _, statErr := os.Stat("/sys/class/mdev_bus"); statErr == nil {
+			mdevParents, err := nvmdevLib.GetAllParentDevices()
+			if err != nil {
+				log.Warnf("Error listing mdev parent devices: %v", err)
+				return false, nil
+			}
+			for _, p := range mdevParents {
+				mdevAddrs[p.Address] = true
+			}
+		} else if !os.IsNotExist(statErr) {
+			log.Warnf("Error checking mdev_bus: %v", statErr)
+			return false, nil
+		}
+
 		var totalExpected, totalEnabled uint64
 		var pfCount int
 		for _, gpu := range gpus {
 			sriovInfo := gpu.SriovInfo
-			if sriovInfo.IsPF() {
+			if sriovInfo.IsPF() && !mdevAddrs[gpu.Address] {
 				pfCount++
 				totalExpected += sriovInfo.PhysicalFunction.TotalVFs
 				totalEnabled += sriovInfo.PhysicalFunction.NumVFs
